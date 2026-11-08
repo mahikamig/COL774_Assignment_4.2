@@ -1,0 +1,5 @@
+from the checker folder:
+
+python ../part_b/mmnn_b.py ../dataset/synthetic_binary ../part_b
+python check_part_b.py ../part_b ../dataset/synthetic_binary
+python forward_pass.py ../part_b ../part_b/my_params.txt ../dataset/synthetic_binary/public_test.npz predictions.npy
