@@ -7,43 +7,43 @@ import numpy as np
 
 # clock starts when the program starts
 START_TIME = time.time()
-# stop everything after 9 minutes (limit is 10)
+# stop everything after about 8 minutes (limit is 10)
 TIME_BUDGET = 540.0
 # dont start a new try if less than this is left
-MIN_RUN_TIME = 60.0
+MIN_RUN_TIME = 40.0
 # hidden test set size, used to scale the error count
 N_TEST = 20000
-# extra train rows used for choosing the best model
+# held out train rows used for choosing the best model
 SELECTION_TRAIN_ROWS = 40000
+# part of train rows used for training, rest is held out
+TRAIN_FRACTION = 0.80
 
 # all my settings, same names as param.txt plus a few extra
 PARAMS = {
-    "epochs":        150,
-    "batch":         128,
-    "arch":          [10, 16, 8, 6, 1],
+    "batch":         64,
+    "arch":          [10, 12, 12, 12, 1],
+    "archs":         [[10, 12, 12, 12, 1], [10, 16, 16, 16, 1], [10, 14, 14, 10, 1], [10, 14, 12, 8, 1]],
     "lr_type":       1,
-    "lr":            0.1,
+    "lr":            1.0,
     "act":           1,
     "seed":          12345,
     "lam_head":      1e-3,
-    "lam_hidden":    1e-3,
-    "E_w":           15,
+    "lam_hidden":    1e-4,
+    "E_w":           14,
     "P":             15,
-    "momentum":      0.9,
-    "E_w_max":       45,
-    "warm_err":      0.005,
-    "warm_patience": 6,
-    "abort_err":     0.015,
-    "abort_after":   30,
-    "ramp":          10,
+    "momentum":      0.0,
+    "E_w_max":       40,
+    "warm_err":      0.0,
+    "abort_err":     0.01,
+    "sparse_epochs": 36,
     "tau":           1e-3,
-    "max_time":      160.0,
-    "ft_epochs":     2,
-    "ft_lr":         0.02,
-    "prune_rounds":  3,
-    "prune_tol":     0.6,
-    "sv_dup":        30,
-    "sv_from":       20,
+    "ft_lr":         0.3,
+    "ft_batch":      64,
+    "ft_rows":       60000,
+    "final_ft_rows": 200000,
+    "chunk":         16,
+    "prune_trials":  30,
+    "prune_time":    60.0,
 }
 
 
@@ -125,13 +125,12 @@ def reshape_labels(y):
     return y.reshape(-1, 1)
 
 
-def build_selection_set(X, Y, X_test, Y_test, seed):
-    # public test + some random train rows, used to pick the best model
-    np.random.seed(seed)
-    idx = np.random.choice(X.shape[0], size=min(SELECTION_TRAIN_ROWS, X.shape[0]), replace=False)
-    if X_test is None:
-        return X[idx], Y[idx]
-    return np.vstack([X_test, X[idx]]), np.vstack([Y_test, Y[idx]])
+def build_selection_set(X, Y, seed):
+    # 80% of train rows to train, the rest held out to pick the best model
+    order = np.random.default_rng(seed).permutation(X.shape[0])
+    n_fit = int(TRAIN_FRACTION * X.shape[0])
+    fit, held = order[:n_fit], order[n_fit:][:SELECTION_TRAIN_ROWS]
+    return X[fit], Y[fit], X[held], Y[held]
 
 
 def forward_pass(X, weights):
@@ -168,16 +167,6 @@ def estimate_score(X_sel, Y_sel, weights):
     m_est = N_TEST * count_misclassified(X_sel, Y_sel, weights) / X_sel.shape[0]
     k = count_nonzero_weights(weights)
     return m_est + k, m_est, k
-
-
-def add_support_vector_copies(X, Y, weights, perm, copies):
-    # points with y f < 1 get extra copies so rare wrong cells pull harder
-    As, Zs = forward_pass(X, weights)
-    sv = np.where((Y * As[-1] < 1).ravel())[0]
-    if len(sv) == 0:
-        return perm
-    idx = np.concatenate([perm] + [sv] * copies)
-    return idx[np.random.permutation(len(idx))]
 
 
 def copy_weights(weights):
@@ -266,224 +255,164 @@ def freeze_and_cascade(weights, M, tau):
             M[l][0, j] = 0
 
 
-def train_one_run(X, Y, X_sel, Y_sel, p, seed, deadline, allow_abort):
+def one_epoch(weights, M, X, Y, lr, batch, lam_scale, p):
+    # one pass over the rows in random order
+    velocities = initialize_velocities(weights)
+    perm = np.random.permutation(X.shape[0])
+    for t in range(0, len(perm), batch):
+        idx = perm[t:t + batch]
+        # forward pass
+        As, Zs = forward_pass(X[idx], weights)
+        # backward pass
+        grads = compute_gradients(weights, [add_bias_column(a) for a in As], Zs, As, Y[idx])
+        # update weights
+        update_weights(weights, grads, M, velocities, lr, lam_scale, p)
+
+
+def train_one_run(X, Y, X_sel, Y_sel, p, seed, deadline):
     # now need to train the loop
     weights = initialize_weights(p["arch"], seed)
+    np.random.seed(seed)
     M = initialize_masks(weights)
-    velocities = initialize_velocities(weights)
-    N = X.shape[0]
-    epochs = p["epochs"]
-    batch = p["batch"]
-    start = None
-    best = None
-    since = 0
-    warm_best = np.inf
-    warm_since = 0
-    aborted = False
-    epochs_done = 0
-
-    for e in range(1, epochs + 1):
-        # stop if this try is out of time
-        if time.time() > deadline:
-            break
-        # get learning rate, constant within an epoch
+    e = 0
+    # warm up: train without shrink till no mistakes on held out rows
+    while True:
+        e += 1
         lr = learning_rate_for_epoch(p["lr"], p["lr_type"], e)
-        # shrink only after warm up, slowly increase it over ramp epochs
-        constrained = start is not None and e >= start
-        lam_scale = 0.0
-        if constrained:
-            lam_scale = min(1.0, (e - start + 1) / p["ramp"])
-        # shuffle rows every epoch
-        perm = np.random.permutation(N)
-        if p["sv_dup"] > 0 and e > p["sv_from"]:
-            perm = add_support_vector_copies(X, Y, weights, perm, p["sv_dup"])
-        # now we will do batch training
-        for t in range(0, len(perm), batch):
-            idx = perm[t:t + batch]
-            curr_X = X[idx]
-            # forward pass
-            As, Zs = forward_pass(curr_X, weights)
-            # backward pass
-            grads = compute_gradients(weights, [add_bias_column(a) for a in As], Zs, As, Y[idx])
-            # update weights
-            update_weights(weights, grads, M, velocities, lr, lam_scale, p)
-            if (t // batch) % 256 == 255 and time.time() > deadline:
-                break
-        epochs_done = e
-        # end of epoch
-        if constrained:
-            freeze_and_cascade(weights, M, p["tau"])
-            for l in range(len(velocities)):
-                velocities[l] *= M[l]
-
+        one_epoch(weights, M, X, Y, lr, p["batch"], 0.0, p)
+        err = count_misclassified(X_sel, Y_sel, weights) / X_sel.shape[0]
+        if e >= p["E_w"] and err <= p["warm_err"]:
+            break
+        # stuck with too many mistakes, give up this try
+        if e >= p["E_w_max"]:
+            if err > p["abort_err"]:
+                return {"aborted": True}
+            break
+        if time.time() > deadline:
+            return {"aborted": True}
+    E_w_used = e + 1
+    # shrink: L1 for a fixed number of epochs, keep the epoch with lowest S
+    score, m_est, k = estimate_score(X_sel, Y_sel, weights)
+    best = {"weights": copy_weights(weights), "M": [m.copy() for m in M], "S": score}
+    for _ in range(p["sparse_epochs"]):
+        e += 1
+        lr = learning_rate_for_epoch(p["lr"], p["lr_type"], e)
+        one_epoch(weights, M, X, Y, lr, p["batch"], 1.0, p)
+        freeze_and_cascade(weights, M, p["tau"])
         score, m_est, k = estimate_score(X_sel, Y_sel, weights)
-        # warm up: decide when to start shrinking, or give up if stuck
-        if start is None:
-            err = m_est / N_TEST
-            if m_est < 0.97 * warm_best:
-                warm_best, warm_since = m_est, 0
-            else:
-                warm_since += 1
-            plateau = warm_since >= p["warm_patience"]
-            # learned well enough, start shrinking next epoch
-            if e >= p["E_w"] and (err <= p["warm_err"] or (plateau and err <= p["abort_err"])):
-                start = e + 1
-            # stuck with too many mistakes, give up this try
-            elif allow_abort and e >= p["abort_after"] and plateau and err > p["abort_err"]:
-                aborted = True
-                break
-            elif e >= p["E_w_max"]:
-                start = e + 1
-        # after warm up: keep the epoch with lowest S, stop if no gain for P epochs
-        elif constrained:
-            if best is None or score < best["S"]:
-                best = {"weights": copy_weights(weights), "S": score, "M_est": m_est, "K": k}
-                since = 0
-            else:
-                since += 1
-                if since >= p["P"]:
-                    break
-
-    if best is None:
-        score, m_est, k = estimate_score(X_sel, Y_sel, weights)
-        best = {"weights": copy_weights(weights), "S": score, "M_est": m_est, "K": k}
-    best["seed"] = seed
-    best["epochs_done"] = epochs_done
-    best["aborted"] = aborted
-    best["E_w_used"] = start if start is not None else epochs_done + 1
-    return best
-
-
-def fine_tune_weights(weights, X, Y, p, epochs, lr, deadline):
-    # train only the non zero weights a bit more, no shrink
-    M = [(W != 0).astype(np.float32) for W in weights]
-    velocities = initialize_velocities(weights)
-    N = X.shape[0]
-    batch = p["batch"]
-    for e in range(epochs):
+        if score < best["S"]:
+            best = {"weights": copy_weights(weights), "M": [m.copy() for m in M], "S": score}
         if time.time() > deadline:
             break
-        perm = np.random.permutation(N)
-        if p["sv_dup"] > 0:
-            perm = add_support_vector_copies(X, Y, weights, perm, p["sv_dup"])
-        for t in range(0, len(perm), batch):
-            idx = perm[t:t + batch]
-            As, Zs = forward_pass(X[idx], weights)
-            grads = compute_gradients(weights, [add_bias_column(a) for a in As], Zs, As, Y[idx])
-            update_weights(weights, grads, M, velocities, lr, 0.0, p)
-            if (t // batch) % 256 == 255 and time.time() > deadline:
-                break
+    # cut what is not needed, checking the score after every cut
+    prune_deadline = min(deadline, time.time() + p["prune_time"])
+    weights, M, score = greedy_prune_weights(best["weights"], best["M"], X, Y, X_sel, Y_sel, p, prune_deadline)
+    return {"weights": weights, "M": M, "S": score, "seed": seed, "arch": p["arch"],
+            "epochs_done": e, "E_w_used": E_w_used, "aborted": False}
+
+
+def fine_tune_weights(weights, M, X, Y, p, rows):
+    # train only the non zero weights a bit more on some random rows, no shrink
+    idx = np.random.choice(X.shape[0], min(rows, X.shape[0]), replace=False)
+    one_epoch(weights, M, X[idx], Y[idx], p["ft_lr"], p["ft_batch"], 0.0, p)
     return weights
 
 
-def greedy_prune_weights(weights, X_sel, Y_sel, tol, deadline):
-    # try removing things, keep the removal if it adds less mistakes than weights it saves
+def try_cut(weights, M, score, cut, X, Y, X_sel, Y_sel, p):
+    # make the cut on a copy, fine tune, keep it only if S goes down
+    new_weights = copy_weights(weights)
+    new_M = [m.copy() for m in M]
+    cut(new_weights, new_M)
+    freeze_and_cascade(new_weights, new_M, p["tau"])
+    fine_tune_weights(new_weights, new_M, X, Y, p, p["ft_rows"])
+    new_score = estimate_score(X_sel, Y_sel, new_weights)[0]
+    if new_score < score:
+        return new_weights, new_M, new_score, True
+    return weights, M, score, False
+
+
+def greedy_prune_weights(weights, M, X, Y, X_sel, Y_sel, p, deadline):
+    score = estimate_score(X_sel, Y_sel, weights)[0]
     L = len(weights)
-    base_errors = count_misclassified(X_sel, Y_sel, weights)
-    scale = N_TEST / X_sel.shape[0]
-
-    # first try removing whole hidden units
+    # first try removing whole hidden units, weakest ones first
     for l in range(L - 1):
-        for j in range(weights[l].shape[1]):
+        alive = np.where(np.any(M[l + 1][1:] != 0, axis=1))[0]
+        order = alive[np.argsort(np.abs(weights[l + 1][1:][alive]).sum(axis=1))]
+        for j in order:
             if time.time() > deadline:
-                return weights
-            k = np.count_nonzero(weights[l][:, j]) + np.count_nonzero(weights[l + 1][1 + j])
-            if k == 0:
-                continue
-            column = weights[l][:, j].copy()
-            row = weights[l + 1][1 + j].copy()
-            weights[l][:, j] = 0
-            weights[l + 1][1 + j] = 0
-            errors = count_misclassified(X_sel, Y_sel, weights)
-            if (errors - base_errors) * scale < tol * k:
-                base_errors = errors
-            else:
-                weights[l][:, j] = column
-                weights[l + 1][1 + j] = row
-
-    # then try single weights, smallest first
-    candidates = []
-    for l in range(L):
-        rows, cols = np.nonzero(weights[l])
-        for a, b in zip(rows, cols):
-            candidates.append((abs(weights[l][a, b]), l, a, b))
-    candidates.sort()
-    for i, (_, l, a, b) in enumerate(candidates):
-        if i % 16 == 0 and time.time() > deadline:
+                return weights, M, score
+            def cut(W, Mc, l=l, j=j):
+                W[l][:, j] = 0
+                Mc[l][:, j] = 0
+                W[l + 1][1 + j] = 0
+                Mc[l + 1][1 + j] = 0
+            weights, M, score, _ = try_cut(weights, M, score, cut, X, Y, X_sel, Y_sel, p)
+    # then chunks of the smallest weights, chunk is halved when a cut makes S worse
+    chunk = p["chunk"]
+    fails = 0
+    skip = set()
+    while time.time() < deadline:
+        candidates = []
+        for l in range(L):
+            for a, b in zip(*np.nonzero(M[l])):
+                if (l, a, b) not in skip:
+                    candidates.append((abs(float(weights[l][a, b])), l, a, b))
+        if not candidates:
             break
-        value = weights[l][a, b]
-        if value == 0:
-            continue
-        weights[l][a, b] = 0
-        errors = count_misclassified(X_sel, Y_sel, weights)
-        if (errors - base_errors) * scale < tol:
-            base_errors = errors
+        candidates.sort()
+        group = candidates[:chunk]
+        def cut(W, Mc, group=group):
+            for _, l, a, b in group:
+                W[l][a, b] = 0
+                Mc[l][a, b] = 0
+        weights, M, score, kept = try_cut(weights, M, score, cut, X, Y, X_sel, Y_sel, p)
+        if kept:
+            fails = 0
+        elif chunk > 1:
+            chunk //= 2
         else:
-            weights[l][a, b] = value
+            # this single weight is needed, skip it from now on
+            skip.add(group[0][1:])
+            fails += 1
+            if fails >= p["prune_trials"]:
+                break
+    return weights, M, score
 
-    # clean up dead units
-    M = [(W != 0).astype(np.float32) for W in weights]
-    freeze_and_cascade(weights, M, 0.0)
-    return weights
 
-
-def polish_weights(result, X, Y, X_sel, Y_sel, p, deadline):
-    # few rounds of fine tune + prune, keep whatever gives lowest S
-    np.random.seed(result["seed"] + 7)
+def polish_weights(result, X, Y, X_sel, Y_sel, p):
+    # one last fine tune on all train rows, keep it only if S does not get worse
     weights = copy_weights(result["weights"])
-    best = dict(result)
-    for r in range(p["prune_rounds"]):
-        if time.time() > deadline:
-            break
-        weights = fine_tune_weights(weights, X, Y, p, p["ft_epochs"], p["ft_lr"], deadline)
-        score, m_est, k = estimate_score(X_sel, Y_sel, weights)
-        if score < best["S"]:
-            best.update(weights=copy_weights(weights), S=score, M_est=m_est, K=k)
-        weights = greedy_prune_weights(weights, X_sel, Y_sel, p["prune_tol"], deadline)
-        score, m_est, k = estimate_score(X_sel, Y_sel, weights)
-        if score < best["S"]:
-            best.update(weights=copy_weights(weights), S=score, M_est=m_est, K=k)
-        else:
-            weights = copy_weights(best["weights"])
-    # one last small fine tune
-    if time.time() < deadline:
-        weights = fine_tune_weights(copy_weights(best["weights"]), X, Y, p, 1, p["ft_lr"] * 0.5, deadline)
-        score, m_est, k = estimate_score(X_sel, Y_sel, weights)
-        if score < best["S"]:
-            best.update(weights=copy_weights(weights), S=score, M_est=m_est, K=k)
-    return best
+    M = [m.copy() for m in result["M"]]
+    fine_tune_weights(weights, M, X, Y, p, p["final_ft_rows"])
+    if estimate_score(X_sel, Y_sel, weights)[0] <= result["S"]:
+        result["weights"] = weights
+    return result
 
 
 def train(X, y, X_test, y_test, p, output_path):
-    # train many times with new seeds till time runs out, keep the best one
+    # train the networks in turn with new seeds till time runs out, keep the best one
+    # public test is not used, the held out train rows pick the model
     Y = reshape_labels(y)
-    Y_test = None if y_test is None else reshape_labels(y_test)
-    X_sel, Y_sel = build_selection_set(X, Y, X_test, Y_test, p["seed"])
+    X_fit, Y_fit, X_sel, Y_sel = build_selection_set(X, Y, p["seed"])
     budget_end = START_TIME + TIME_BUDGET
     best = None
     run = 0
-    while True:
-        remaining = budget_end - time.time()
-        # not enough time left for another try
-        if remaining < MIN_RUN_TIME and best is not None:
-            break
-        if remaining <= 5:
-            break
+    # keep going a little longer only if every try so far got stuck
+    while time.time() < budget_end - MIN_RUN_TIME or (best is None and time.time() < budget_end + 30):
+        p_run = dict(p, arch=p["archs"][run % len(p["archs"])])
         seed = p["seed"] + 1000 * run
-        run_deadline = time.time() + min(p["max_time"], remaining)
-        # give up early only if we already have a good model or enough time is left
-        good_found = best is not None and not best["aborted"]
-        allow_abort = good_found or remaining > 2.5 * p["max_time"]
-        result = train_one_run(X, Y, X_sel, Y_sel, p, seed, run_deadline, allow_abort)
-        if not result["aborted"]:
-            polish_deadline = min(budget_end, run_deadline + 0.35 * p["max_time"])
-            result = polish_weights(result, X, Y, X_sel, Y_sel, p, polish_deadline)
+        result = train_one_run(X_fit, Y_fit, X_sel, Y_sel, p_run, seed, budget_end - 20)
+        run += 1
+        if result["aborted"]:
+            continue
         # new best: save files right away so nothing is lost if killed
         if best is None or result["S"] < best["S"]:
             best = result
+            best["p"] = p_run
             save_weights(best["weights"], output_path)
-            write_params(best, p, output_path)
-        run += 1
+            write_params(best, p_run, output_path)
+    best = polish_weights(best, X, Y, X_sel, Y_sel, best["p"])
+    write_params(best, best["p"], output_path)
     return best["weights"]
 
 
