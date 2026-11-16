@@ -5,10 +5,15 @@ import os
 import time
 import numpy as np
 
+# clock starts when the program starts
 START_TIME = time.time()
+# stop everything after 9 minutes (limit is 10)
 TIME_BUDGET = 540.0
+# dont start a new try if less than this is left
 MIN_RUN_TIME = 60.0
+# hidden test set size, used to scale the error count
 N_TEST = 20000
+# extra train rows used for choosing the best model
 SELECTION_TRAIN_ROWS = 40000
 
 # all my settings, same names as param.txt plus a few extra
@@ -37,6 +42,8 @@ PARAMS = {
     "ft_lr":         0.02,
     "prune_rounds":  3,
     "prune_tol":     0.6,
+    "sv_dup":        30,
+    "sv_from":       20,
 }
 
 
@@ -163,6 +170,16 @@ def estimate_score(X_sel, Y_sel, weights):
     return m_est + k, m_est, k
 
 
+def add_support_vector_copies(X, Y, weights, perm, copies):
+    # points with y f < 1 get extra copies so rare wrong cells pull harder
+    As, Zs = forward_pass(X, weights)
+    sv = np.where((Y * As[-1] < 1).ravel())[0]
+    if len(sv) == 0:
+        return perm
+    idx = np.concatenate([perm] + [sv] * copies)
+    return idx[np.random.permutation(len(idx))]
+
+
 def copy_weights(weights):
     # save a copy so later training doesnt change it
     return [W.copy() for W in weights]
@@ -278,8 +295,10 @@ def train_one_run(X, Y, X_sel, Y_sel, p, seed, deadline, allow_abort):
             lam_scale = min(1.0, (e - start + 1) / p["ramp"])
         # shuffle rows every epoch
         perm = np.random.permutation(N)
+        if p["sv_dup"] > 0 and e > p["sv_from"]:
+            perm = add_support_vector_copies(X, Y, weights, perm, p["sv_dup"])
         # now we will do batch training
-        for t in range(0, N, batch):
+        for t in range(0, len(perm), batch):
             idx = perm[t:t + batch]
             curr_X = X[idx]
             # forward pass
@@ -345,7 +364,9 @@ def fine_tune_weights(weights, X, Y, p, epochs, lr, deadline):
         if time.time() > deadline:
             break
         perm = np.random.permutation(N)
-        for t in range(0, N, batch):
+        if p["sv_dup"] > 0:
+            perm = add_support_vector_copies(X, Y, weights, perm, p["sv_dup"])
+        for t in range(0, len(perm), batch):
             idx = perm[t:t + batch]
             As, Zs = forward_pass(X[idx], weights)
             grads = compute_gradients(weights, [add_bias_column(a) for a in As], Zs, As, Y[idx])
